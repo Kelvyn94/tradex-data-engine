@@ -285,11 +285,15 @@ class ICTService:
                 reasons.append('Price in premium zone - sell opportunity')
                 confidence += 0.05
         
-        # 6. Killzone
+        # 6. Killzone - an active session window means higher liquidity and
+        # a more reliable read on whatever the other factors say, which is
+        # legitimate to reflect in confidence. It says nothing about
+        # direction on its own, so it must not move the score either way -
+        # this used to add +0.5 unconditionally, silently biasing every
+        # combined signal toward BUY whenever any killzone was open.
         killzones = analysis.get('killzones', {})
         for name, data in killzones.items():
             if data.get('is_active', False):
-                score += 0.5
                 reasons.append(f'Active {name}')
                 confidence += 0.03
         

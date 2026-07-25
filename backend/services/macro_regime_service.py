@@ -145,8 +145,10 @@ class MacroRegimeService:
         # Risk regime from VIX level - standard convention: <20 calm/
         # risk-on, 20-25 elevated, >=25 risk-off/fear.
         risk_regime = None
+        risk_regime_caveat = None
         if "VIX" in results:
             vix_val = results["VIX"]["value"]
+            vix_change_pct = results["VIX"]["changePercent"]
             if vix_val < 20:
                 risk_regime = "RISK_ON"
             elif vix_val < 25:
@@ -154,7 +156,24 @@ class MacroRegimeService:
             else:
                 risk_regime = "RISK_OFF"
 
-        payload = {"series": results, "riskRegime": risk_regime}
+            # The level-based label can look contradictory next to a fast
+            # VIX move that hasn't crossed a zone boundary yet (e.g. a 12%
+            # spike that's still under 20 reads as "Risk-On" even though a
+            # move that size is real risk-off momentum). Flag it explicitly
+            # rather than let the label imply nothing unusual is happening.
+            VIX_SHARP_MOVE_THRESHOLD_PCT = 8.0
+            if abs(vix_change_pct) >= VIX_SHARP_MOVE_THRESHOLD_PCT:
+                direction_word = "up" if vix_change_pct > 0 else "down"
+                risk_regime_caveat = (
+                    f"VIX moving sharply {direction_word} today "
+                    f"({vix_change_pct:+.1f}%) - regime label reflects level only, not today's move"
+                )
+
+        payload = {
+            "series": results,
+            "riskRegime": risk_regime,
+            "riskRegimeCaveat": risk_regime_caveat,
+        }
         if errors:
             # TEMPORARY DIAGNOSTIC field - remove once DXY root cause is fixed.
             payload["_fetchErrors"] = errors
