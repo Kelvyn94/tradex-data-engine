@@ -1,15 +1,27 @@
 """
 Macro regime service: US Dollar Index (DXY), 10-Year Treasury Yield,
-and VIX - via the existing yfinance dependency already used by
-YahooProvider. No new provider or signup.
+and VIX.
+
+DXY and US10Y still come from yfinance (YahooProvider's existing
+dependency). VIX has been moved to FRED's VIXCLS series instead -
+same underlying CBOE VIX index, just published directly by the Fed
+rather than scraped from Yahoo, which eliminates the YFRateLimitError
+fragility diagnosed in production for this whole module (see
+_fetchErrors below) for VIX specifically. DXY stays on yfinance
+deliberately: FRED has no equivalent to the actual ICE US Dollar
+Index, only a differently-weighted broad dollar index (DTWEXBGS) that
+is a genuinely different number, not just a different source for the
+same one - swapping it in under the "DXY" label would be exactly the
+kind of silent substitution this project avoids elsewhere.
 
 Named MacroRegimeService (not MacroService) deliberately - a
 MacroService already exists in this file's sibling
 (backend/services/macro_service.py), wired to the real
 POST /api/v1/insights/generate route via ai_insight_service.py, using
 FRED for a different set of indicators (FEDFUNDS, UNRATE, DGS10). This
-is a separate, Yahoo-based snapshot service for DXY/yield/VIX
-specifically, not a replacement or extension of that one.
+is a separate snapshot service for DXY/yield/VIX specifically, not a
+replacement or extension of that one - it happens to also use FRED
+now, for VIX only, coincidentally.
 
 Verified live before building this (don't assume other Yahoo tickers
 working means these do too):
@@ -18,7 +30,12 @@ working means these do too):
   yield percentage (e.g. 4.70 = 4.70%) against the actual current
   value, not assumed from the ticker's historical CBOE x10-index
   naming convention.
-- ^VIX (CBOE Volatility Index): confirmed real data.
+- VIXCLS (FRED): confirmed real data, same index as yfinance's ^VIX,
+  different publisher. FRED's publishing lag was observed at several
+  days (not same-day) when this was tested live - a real reliability-
+  for-freshness trade, and a bigger one than "next business day" would
+  suggest. Worth re-checking actual lag periodically; FRED's own docs
+  don't commit to a fixed delay for this series.
 
 This is a lightweight snapshot service (latest value + change), not
 routed through YahooProvider/DownloadService/the candles DB table -
@@ -32,23 +49,32 @@ import time
 from datetime import datetime, timedelta
 from typing import Dict, Optional, Tuple
 
+import requests
 import yfinance as yf
+
+from backend.config.settings import settings
 
 logger = logging.getLogger(__name__)
 
 MACRO_SERIES = {
     "DXY": {"ticker": "DX-Y.NYB", "label": "US Dollar Index"},
     "US10Y": {"ticker": "^TNX", "label": "10-Year Treasury Yield"},
-    "VIX": {"ticker": "^VIX", "label": "CBOE Volatility Index"},
+    "VIX": {"ticker": "VIXCLS", "label": "CBOE Volatility Index"},
 }
 
 # Diagnosed in production (see _fetchErrors): DXY intermittently fails
 # with yfinance's YFRateLimitError from Render's IP while the other two
 # series succeed in the same run. Retrying with backoff is the correct
 # fix for genuine rate-limiting (as opposed to a permanent block, which
-# would fail identically on every retry too).
+# would fail identically on every retry too). Only DXY/US10Y go through
+# this path now - VIX's FRED fetch has its own, simpler error handling
+# below since FRED's free tier has generous, well-documented rate
+# limits and doesn't exhibit the same failure mode.
 MAX_FETCH_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = (2, 5)
+
+FRED_OBSERVATIONS_URL = "https://api.stlouisfed.org/fred/series/observations"
+FRED_VIX_SERIES_ID = "VIXCLS"
 
 
 class MacroRegimeService:
@@ -86,6 +112,54 @@ class MacroRegimeService:
 
         return None, last_error
 
+    def _fetch_vix_from_fred(self) -> Tuple[Optional[dict], Optional[str]]:
+        """
+        Fetches VIXCLS from FRED. Returns (series_dict, error_message);
+        error_message is set only on failure. FRED uses "." for
+        non-trading-day observations, so this pulls a handful of recent
+        rows and filters to the first two genuinely numeric ones rather
+        than assuming the two most recent calendar days are both valid.
+        """
+        if not settings.FRED_API_KEY:
+            return None, "FRED_API_KEY not configured"
+
+        try:
+            response = requests.get(
+                FRED_OBSERVATIONS_URL,
+                params={
+                    "series_id": FRED_VIX_SERIES_ID,
+                    "api_key": settings.FRED_API_KEY,
+                    "file_type": "json",
+                    "sort_order": "desc",
+                    "limit": 10,
+                },
+                timeout=10,
+            )
+            response.raise_for_status()
+            observations = response.json().get("observations", [])
+            valid = [o for o in observations if o.get("value") not in (None, ".")]
+
+            if len(valid) < 2:
+                return None, f"fewer than 2 valid VIXCLS observations ({len(valid)} found)"
+
+            latest_obs, previous_obs = valid[0], valid[1]
+            latest = float(latest_obs["value"])
+            previous = float(previous_obs["value"])
+            change = latest - previous
+            change_pct = (change / previous * 100) if previous else 0.0
+
+            return {
+                "label": "CBOE Volatility Index",
+                "ticker": FRED_VIX_SERIES_ID,
+                "value": latest,
+                "change": change,
+                "changePercent": change_pct,
+                "direction": "up" if change > 0 else "down" if change < 0 else "flat",
+                "asOf": latest_obs["date"],
+            }, None
+        except Exception as e:
+            return None, f"{type(e).__name__}: {e}"
+
     def get_macro_context(self, force_refresh: bool = False) -> Optional[Dict]:
         """
         Returns {"series": {...}, "riskRegime": "..."} or None only if
@@ -113,30 +187,36 @@ class MacroRegimeService:
         prior_series = (self._cache or {}).get("series", {})
 
         for key, meta in MACRO_SERIES.items():
-            data, error = self._fetch_one(meta["ticker"])
-            if data is None:
-                logger.error(
-                    f"Macro fetch exhausted {MAX_FETCH_ATTEMPTS} attempts for {meta['ticker']}: {error}"
-                )
+            if key == "VIX":
+                series_result, error = self._fetch_vix_from_fred()
+            else:
+                series_result, error = None, None
+                data, fetch_error = self._fetch_one(meta["ticker"])
+                if data is None:
+                    error = fetch_error
+                else:
+                    latest = float(data["Close"].iloc[-1])
+                    previous = float(data["Close"].iloc[-2])
+                    change = latest - previous
+                    change_pct = (change / previous * 100) if previous else 0.0
+                    series_result = {
+                        "label": meta["label"],
+                        "ticker": meta["ticker"],
+                        "value": latest,
+                        "change": change,
+                        "changePercent": change_pct,
+                        "direction": "up" if change > 0 else "down" if change < 0 else "flat",
+                        "asOf": data.index[-1].isoformat(),
+                    }
+
+            if series_result is None:
+                logger.error(f"Macro fetch failed for {key} ({meta['ticker']}): {error}")
                 errors[key] = error or "unknown error"
                 if key in prior_series:
                     results[key] = prior_series[key]
                 continue
 
-            latest = float(data["Close"].iloc[-1])
-            previous = float(data["Close"].iloc[-2])
-            change = latest - previous
-            change_pct = (change / previous * 100) if previous else 0.0
-
-            results[key] = {
-                "label": meta["label"],
-                "ticker": meta["ticker"],
-                "value": latest,
-                "change": change,
-                "changePercent": change_pct,
-                "direction": "up" if change > 0 else "down" if change < 0 else "flat",
-                "asOf": data.index[-1].isoformat(),
-            }
+            results[key] = series_result
 
         if not results:
             logger.warning("Macro: no data available for any tracked series")
