@@ -28,4 +28,3 @@ apscheduler
 pytz
 
 # PostgreSQL drivers
-psycopg[binary]>=3.2,<4
