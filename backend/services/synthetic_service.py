@@ -109,6 +109,7 @@ class SyntheticService:
             # Add metadata
             result['symbol'] = 'XAUEUR'
             result['timeframe'] = timeframe
+            result['is_synthetic'] = True
             
             logger.info(f"Created synthetic XAUEUR: {len(result)} rows")
             return result
@@ -188,6 +189,7 @@ class SyntheticService:
             # Add metadata
             result['symbol'] = 'XAUGBP'
             result['timeframe'] = timeframe
+            result['is_synthetic'] = True
             
             logger.info(f"Created synthetic XAUGBP: {len(result)} rows")
             return result

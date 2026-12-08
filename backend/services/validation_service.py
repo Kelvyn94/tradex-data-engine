@@ -112,27 +112,27 @@ class ValidationService:
         df: pd.DataFrame
     ) -> bool:
 
-        bad = 0
+        required = {"open", "high", "low", "close"}
+        if not required.issubset(df.columns):
+            self.report["bad_ohlc_rows"] = 0
+            return False
 
-        for _, row in df.iterrows():
+        values = df[list(required)].apply(pd.to_numeric, errors="coerce")
+        finite = pd.Series(True, index=df.index)
+        for column in required:
+            finite &= values[column].map(lambda value: pd.notna(value) and value not in (float("inf"), float("-inf")))
 
-            if row["high"] < row["low"]:
-                bad += 1
+        invalid = (
+            ~finite
+            | (values["high"] < values["low"])
+            | (values["high"] < values["open"])
+            | (values["high"] < values["close"])
+            | (values["low"] > values["open"])
+            | (values["low"] > values["close"])
+        )
 
-            if row["high"] < row["open"]:
-                bad += 1
-
-            if row["high"] < row["close"]:
-                bad += 1
-
-            if row["low"] > row["open"]:
-                bad += 1
-
-            if row["low"] > row["close"]:
-                bad += 1
-
+        bad = int(invalid.sum())
         self.report["bad_ohlc_rows"] = bad
-
         return bad == 0
 
     #####################################################
@@ -192,9 +192,22 @@ class ValidationService:
 
         self.report["quality_score"] = self.calculate_quality_score()
 
+        # Integrity violations are hard failures, regardless of the aggregate
+        # score. A candle with impossible OHLC values must never be accepted
+        # simply because it is a small fraction of a large download.
+        hard_failures = (
+            self.report.get("total_rows", 0) == 0
+            or bool(self.report.get("missing_columns"))
+            or self.report.get("duplicates", 0) > 0
+            or self.report.get("missing_values", 0) > 0
+            or not self.report.get("date_validation", False)
+            or self.report.get("bad_ohlc_rows", 0) > 0
+            or self.report.get("negative_volume", 0) > 0
+        )
+
         self.report["status"] = (
             "PASS"
-            if self.report["quality_score"] >= 90
+            if not hard_failures and self.report["quality_score"] >= 90
             else "FAIL"
         )
 

@@ -33,6 +33,7 @@ class AggregationService:
         # Ensure timestamp is datetime
         if 'timestamp' in df_copy.columns:
             df_copy['timestamp'] = pd.to_datetime(df_copy['timestamp'])
+            df_copy['_source_count'] = 1
             df_copy = df_copy.set_index('timestamp')
         else:
             logger.error("DataFrame missing 'timestamp' column")
@@ -46,16 +47,32 @@ class AggregationService:
             return None
         
         # Resample to 4h (using lowercase 'h' for hour)
+        # Keep only complete four-hour buckets. Counting source observations
+        # prevents partial edge buckets or gaps from masquerading as 4h candles.
         resampled = df_copy.resample('4h').agg({
             'open': 'first',
             'high': 'max',
             'low': 'min',
             'close': 'last',
-            'volume': 'sum'
+            'volume': 'sum',
+            '_source_count': 'sum'
         })
-        
-        # Remove rows with NaN values
-        resampled = resampled.dropna()
+
+        # A count of four alone is insufficient: four irregularly spaced
+        # observations could still occupy one bucket. Require hourly spacing
+        # within every accepted bucket as well.
+        bucket_validity = df_copy.groupby(pd.Grouper(freq='4h')).apply(
+            lambda bucket: (
+                len(bucket) == 4
+                and bucket.index.to_series().diff().dropna().eq(pd.Timedelta(hours=1)).all()
+            )
+        )
+        valid_buckets = bucket_validity[bucket_validity].index
+        resampled = resampled[
+            (resampled['_source_count'] == 4)
+            & resampled.index.isin(valid_buckets)
+        ]
+        resampled = resampled.drop(columns=['_source_count']).dropna()
         
         if resampled.empty:
             logger.warning("No 4h data after aggregation")

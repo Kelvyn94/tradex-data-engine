@@ -2,10 +2,12 @@
 Data API routes for TradeX Data Engine.
 """
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Header
 from typing import Optional, List
 from datetime import datetime, timedelta
 import pandas as pd
+
+from backend.services.update_auth import require_update_token
 
 from backend.services.database_service import db_service
 from backend.services.download_service import DownloadService
@@ -187,11 +189,14 @@ async def get_macro(
 async def trigger_update(
     assets: Optional[List[str]] = None,
     timeframes: Optional[List[str]] = None,
-    days: int = 5
+    days: int = Query(default=5, ge=1, le=30),
+    x_data_engine_token: Optional[str] = Header(default=None),
 ):
     """
-    Manually trigger a data update.
+    Manually trigger a data update. Requires DATA_ENGINE_UPDATE_TOKEN.
     """
+    require_update_token(x_data_engine_token)
+
     try:
         from backend.config.settings import settings
         

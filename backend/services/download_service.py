@@ -174,19 +174,19 @@ class DownloadService:
             
             result['rows'] = len(df)
 
-            # Validate data. A FAIL is logged loudly (with the specific
-            # issues and quality score) but does not block storage - on a
-            # free-tier pipeline, gaps from cold starts/rate limits are
-            # expected occasionally, and refusing to store anything less
-            # than perfect would mean legitimate data silently never
-            # arrives rather than arriving with a visible caveat.
+            # Quality failures must not enter the stored dataset. Preserve the
+            # report in the result so callers can diagnose rejected downloads.
             validation_report = self.validation_service.validate(df)
             result['validation'] = validation_report
-            if validation_report['status'] == 'FAIL':
-                logger.warning(
-                    f"Data quality FAIL for {symbol} {timeframe} "
-                    f"(score={validation_report['quality_score']}): {validation_report}"
+            if validation_report['status'] != 'PASS':
+                result['message'] = (
+                    f"Rejected {symbol} {timeframe}: data quality validation failed "
+                    f"(score={validation_report['quality_score']})"
                 )
+                logger.error(
+                    f"Data quality FAIL for {symbol} {timeframe}: {validation_report}"
+                )
+                return result
 
             # Clean data
             cleaned_df, _ = self.cleaning_service.clean_dataframe(df)
@@ -304,7 +304,22 @@ class DownloadService:
                 return result
             
             result['rows'] = len(df)
-            
+
+            # Synthetic instruments are subject to the same integrity gate as
+            # provider-sourced instruments. Never persist an invalid cross-rate.
+            validation_report = self.validation_service.validate(df)
+            result['validation'] = validation_report
+            if validation_report['status'] != 'PASS':
+                result['message'] = (
+                    f"Rejected synthetic {symbol} {timeframe}: data quality "
+                    f"validation failed (score={validation_report['quality_score']})"
+                )
+                logger.error(
+                    f"Synthetic data quality FAIL for {symbol} {timeframe}: "
+                    f"{validation_report}"
+                )
+                return result
+
             # Save synthetic data
             raw_path = self.storage_service.save_raw_data(df, symbol, timeframe)
             
