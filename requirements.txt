@@ -6,6 +6,9 @@ python-dotenv
 # app genuinely doesn't use (Settings is a plain dataclass), stays removed.
 pydantic
 sqlalchemy
+# The production DATABASE_URL uses SQLAlchemy's psycopg (v3) dialect.
+# Keep psycopg2-binary for compatibility with any legacy psycopg2 URLs.
+psycopg[binary]>=3.2,<4
 psycopg2-binary
 fastapi
 uvicorn[standard]
@@ -23,3 +26,6 @@ requests
 # Scheduling
 apscheduler
 pytz
+
+# PostgreSQL drivers
+psycopg[binary]>=3.2,<4
