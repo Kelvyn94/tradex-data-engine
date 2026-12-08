@@ -12,7 +12,7 @@ from backend.database.models import (
     AssetCandle, MacroIndicator, SentimentData, 
     TechnicalIndicator, TradingSignal, AIInsight
 )
-from sqlalchemy import and_, desc, func
+from sqlalchemy import and_, case, desc, func, or_
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +177,98 @@ class DatabaseService:
             ).order_by(AssetCandle.timestamp).all()
             return [r[0] for r in results]
     
+    def get_data_health_overview(self) -> Dict[str, Any]:
+        """
+        Return read-only coverage and integrity statistics by asset/timeframe.
+        Source provenance is explicitly reported as unavailable because the
+        current candle schema does not persist provider identity.
+        """
+        from datetime import timezone
+
+        interval_minutes = {
+            "30m": 30,
+            "1h": 60,
+            "4h": 240,
+            "daily": 1440,
+            "1d": 1440,
+            "weekly": 10080,
+            "1w": 10080,
+        }
+        now = datetime.now(timezone.utc)
+        invalid_ohlc = or_(
+            AssetCandle.high < AssetCandle.low,
+            AssetCandle.high < AssetCandle.open,
+            AssetCandle.high < AssetCandle.close,
+            AssetCandle.low > AssetCandle.open,
+            AssetCandle.low > AssetCandle.close,
+        )
+
+        with self.db_manager.get_session() as session:
+            rows = session.query(
+                AssetCandle.asset_symbol,
+                AssetCandle.timeframe,
+                func.count(AssetCandle.id).label("candle_count"),
+                func.min(AssetCandle.timestamp).label("first_timestamp"),
+                func.max(AssetCandle.timestamp).label("latest_timestamp"),
+                func.sum(case((AssetCandle.is_synthetic.is_(True), 1), else_=0)).label("synthetic_count"),
+                func.sum(case((invalid_ohlc, 1), else_=0)).label("invalid_ohlc_count"),
+            ).group_by(
+                AssetCandle.asset_symbol,
+                AssetCandle.timeframe,
+            ).order_by(
+                AssetCandle.asset_symbol,
+                AssetCandle.timeframe,
+            ).all()
+
+        instruments = []
+        for row in rows:
+            latest = row.latest_timestamp
+            if latest is not None and latest.tzinfo is None:
+                latest = latest.replace(tzinfo=timezone.utc)
+
+            age_hours = None if latest is None else round(
+                max(0.0, (now - latest).total_seconds() / 3600), 2
+            )
+            interval = interval_minutes.get(row.timeframe.lower())
+            threshold_hours = (
+                max(48, (interval / 60) * 3)
+                if interval is not None and interval >= 1440
+                else (interval / 60) * 3 if interval is not None else 72
+            )
+            if age_hours is None:
+                freshness = "unknown"
+            elif age_hours <= threshold_hours:
+                freshness = "recent"
+            elif age_hours <= max(threshold_hours * 3, 72):
+                freshness = "delayed"
+            else:
+                freshness = "stale"
+
+            instruments.append({
+                "asset": row.asset_symbol,
+                "timeframe": row.timeframe,
+                "candle_count": int(row.candle_count or 0),
+                "first_timestamp": row.first_timestamp.isoformat() if row.first_timestamp else None,
+                "latest_timestamp": row.latest_timestamp.isoformat() if row.latest_timestamp else None,
+                "age_hours": age_hours,
+                "freshness": freshness,
+                "synthetic_count": int(row.synthetic_count or 0),
+                "invalid_ohlc_count": int(row.invalid_ohlc_count or 0),
+                "provider": None,
+                "source_provenance": "not_recorded",
+            })
+
+        return {
+            "as_of": now.isoformat(),
+            "instrument_timeframe_count": len(instruments),
+            "total_candles": sum(item["candle_count"] for item in instruments),
+            "stale_series": sum(item["freshness"] == "stale" for item in instruments),
+            "delayed_series": sum(item["freshness"] == "delayed" for item in instruments),
+            "series_with_invalid_ohlc": sum(item["invalid_ohlc_count"] > 0 for item in instruments),
+            "source_provenance_available": False,
+            "instruments": instruments,
+        }
+
     # ==================== TECHNICAL INDICATORS ====================
     
     def store_indicator(self, asset: str, timeframe: str, 

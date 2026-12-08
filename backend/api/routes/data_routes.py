@@ -109,6 +109,18 @@ async def get_indicators(
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@router.get("/quality/overview")
+async def get_data_quality_overview():
+    """Read-only overview of stored candle coverage, freshness and integrity."""
+    try:
+        return {
+            "status": "success",
+            "data": db_service.get_data_health_overview(),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="Unable to retrieve data quality overview.") from e
+
+
 @router.get("/latest/{asset}")
 async def get_latest(
     asset: str,
